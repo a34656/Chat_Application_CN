@@ -98,15 +98,16 @@ int create_user(const char *username, const char *password)
     //1 means first parameter → username.
     //2 means second parameter → password
     int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    pthread_mutex_unlock(&db_mutex);
-    if (rc == SQLITE_DONE) {
+    if (rc != SQLITE_DONE) {
         printf("Insert failed: %s\n", sqlite3_errmsg(db));
         return -1;
     } else {
         printf("User created successfully!\n");
         return 0;
     }
+
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&db_mutex);
     //Executes the statement.
     //sqlite3_step(stmt) runs the INSERT.
     //If return != SQLITE_DONE, insertion failed (e.g., duplicate username).
@@ -213,14 +214,22 @@ void save_message_to_db(const char *from_username, const char *message)
     const char *sql = "INSERT INTO messages(sender_id, message) "
                       "SELECT id, ? FROM users WHERE username=?;";
 
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK)
+    pthread_mutex_lock(&db_mutex);
+
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK) {
+        fprintf(stderr, "Prepare failed (save_message): %s\n", sqlite3_errmsg(db));
+        pthread_mutex_unlock(&db_mutex);
         return;
+    }
 
-    sqlite3_bind_text(stmt, 1, message, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, 2, from_username, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 1, message, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, from_username, -1, SQLITE_TRANSIENT);
 
-    sqlite3_step(stmt);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        fprintf(stderr, "Message insert failed: %s\n", sqlite3_errmsg(db));
+    }
     sqlite3_finalize(stmt);
+    pthread_mutex_unlock(&db_mutex);
 }
 
 // int main() 

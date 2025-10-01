@@ -1,27 +1,32 @@
+// client.c
+// Simple chat client (improved)
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
-#include <pthread.h>
+#include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <pthread.h>
 
 #define LENGTH 2048
+#define NAME_LEN 32
 
 volatile sig_atomic_t flag = 0;
 int sockfd = 0;
-char name[32];
+char name[NAME_LEN];
 
 void str_overwrite_stdout() {
-    printf("%s", "> ");
+    printf("\r> ");
     fflush(stdout);
 }
 
 void str_trim_lf (char* arr, int length) {
     for (int i = 0; i < length; i++) {
-        if (arr[i] == '\n') {
+        if (arr[i] == '\n' || arr[i] == '\r') {
             arr[i] = '\0';
             break;
         }
@@ -30,122 +35,64 @@ void str_trim_lf (char* arr, int length) {
 
 void catch_ctrl_c_and_exit(int sig) {
     flag = 1;
+    // close the socket to interrupt blocking recv/send
+    if (sockfd) close(sockfd);
 }
 
-void send_msg_handler() {
+void *send_msg_handler(void *arg) {
     char message[LENGTH] = {};
-    char buffer[LENGTH + 32] = {};
+    char buffer[LENGTH + NAME_LEN] = {};
 
     while(1) {
         str_overwrite_stdout();
-        fgets(message, LENGTH, stdin);
+        if (!fgets(message, LENGTH, stdin)) {
+            break;
+        }
         str_trim_lf(message, LENGTH);
 
         if (strcmp(message, "exit") == 0) {
             break;
+        } else if (strlen(message) == 0) {
+            continue;
         } else {
-            sprintf(buffer, "%s: %s\n", name, message);
-            send(sockfd, buffer, strlen(buffer), 0);
+            snprintf(buffer, sizeof(buffer), "%s", message); // server prefixes with name
+            if (send(sockfd, buffer, strlen(buffer), 0) < 0) {
+                perror("send");
+                break;
+            }
         }
 
-        bzero(message, LENGTH);
-        bzero(buffer, LENGTH + 32);
+        memset(message, 0, LENGTH);
+        memset(buffer, 0, LENGTH + NAME_LEN);
     }
     catch_ctrl_c_and_exit(2);
+    return NULL;
 }
 
-void recv_msg_handler() {
+void *recv_msg_handler(void *arg) {
     char message[LENGTH] = {};
     while (1) {
-        int receive = recv(sockfd, message, LENGTH, 0);
+        ssize_t receive = recv(sockfd, message, LENGTH - 1, 0);
         if (receive > 0) {
-            printf("%s", message);
+            message[receive] = '\0';
+            printf("\r%s", message);
             str_overwrite_stdout();
         } else if (receive == 0) {
+            printf("\nServer closed connection\n");
             break;
         } else {
             // error
+            break;
         }
         memset(message, 0, sizeof(message));
     }
+    catch_ctrl_c_and_exit(2);
+    return NULL;
 }
 
-int login_or_register() {
-    int choice;
-    char username[50], password[50], response[100];
-
-    printf("\n=== MENU ===\n");
-    printf("1. Login\n");
-    printf("2. Register\n");
-    printf("Choice: ");
-    scanf("%d", &choice);
-    getchar(); // consume newline
-
-    send(sockfd, &choice, sizeof(choice), 0);
-
-    printf("Enter username: ");
-    scanf("%s", username);
-    printf("Enter password: ");
-    scanf("%s", password);
-
-    int len = strlen(username) + 1;
-    send(sockfd, &len, sizeof(len), 0);
-    send(sockfd, username, len, 0);
-
-    len = strlen(password) + 1;
-    send(sockfd, &len, sizeof(len), 0);
-    send(sockfd, password, len, 0);
-
-    recv(sockfd, response, sizeof(response), 0);
-
-    if (strcmp(response, "OK") == 0) {
-        printf("✅ Success!\n");
-        return 1; // proceed to chat
-    } else {
-        printf("❌ Failed: %s\n", response);
-        return 0;
-        exit(EXIT_FAILURE);
-    }
-}
-
-void start_chatroom() {
-    printf("Please enter your display name: ");
-    getchar(); // clear buffer
-    fgets(name, 32, stdin);
-    str_trim_lf(name, strlen(name));
-
-    if (strlen(name) > 32 || strlen(name) < 2) {
-        printf("Name must be 2–30 chars.\n");
-        exit(EXIT_FAILURE);
-    }
-
-    send(sockfd, name, 32, 0);
-
-    printf("\n=== WELCOME TO THE CHATROOM ===\n");
-
-    pthread_t send_msg_thread, recv_msg_thread;
-
-    if (pthread_create(&send_msg_thread, NULL, (void *)send_msg_handler, NULL) != 0) {
-        printf("ERROR: pthread send\n");
-        exit(EXIT_FAILURE);
-    }
-
-    if (pthread_create(&recv_msg_thread, NULL, (void *)recv_msg_handler, NULL) != 0) {
-        printf("ERROR: pthread recv\n");
-        exit(EXIT_FAILURE);
-    }
-
-    while (1) {
-        if (flag) {
-            printf("\nBye\n");
-            break;
-        }
-    }
-}
-
-int main(int argc, char **argv) {
-    if (argc != 2) {
-        printf("Usage: %s <port>\n", argv[0]);
+int main(int argc, char **argv){
+    if(argc != 2){
+        fprintf(stderr, "Usage: %s <port>\n", argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -154,24 +101,70 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, catch_ctrl_c_and_exit);
 
-    struct sockaddr_in server_addr;
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_addr.s_addr = inet_addr(ip);
-    server_addr.sin_port = htons(port);
+    printf("Please enter your name: ");
+    if (!fgets(name, NAME_LEN, stdin)) return EXIT_FAILURE;
+    str_trim_lf(name, strlen(name));
 
-    if (connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
-        printf("❌ ERROR: connect\n");
+    if (strlen(name) < 2 || strlen(name) >= NAME_LEN){
+        fprintf(stderr, "Name must be between 2 and %d characters.\n", NAME_LEN - 1);
         return EXIT_FAILURE;
     }
 
-    // Loop menu until success
-    while (!login_or_register()) {
-        printf("Try again...\n");
+    struct sockaddr_in server_addr;
+
+    /* Socket settings */
+    sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sockfd < 0){
+        perror("socket");
+        return EXIT_FAILURE;
     }
 
-    // Start chat only if login/register succeeded
-    start_chatroom();
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(port);
+    if(inet_pton(AF_INET, ip, &server_addr.sin_addr) <= 0){
+        perror("inet_pton");
+        close(sockfd);
+        return EXIT_FAILURE;
+    }
+
+    // Connect to Server
+    if (connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) == -1) {
+        perror("connect");
+        close(sockfd);
+        return EXIT_FAILURE;
+    }
+
+    // Send name (only string length, null-terminated)
+    if (send(sockfd, name, strlen(name) + 1, 0) < 0) {
+        perror("send name");
+        close(sockfd);
+        return EXIT_FAILURE;
+    }
+
+    printf("=== WELCOME TO THE CHATROOM ===\n");
+
+    pthread_t send_msg_thread;
+    if(pthread_create(&send_msg_thread, NULL, &send_msg_handler, NULL) != 0){
+        perror("pthread_create send");
+        close(sockfd);
+        return EXIT_FAILURE;
+    }
+
+    pthread_t recv_msg_thread;
+    if(pthread_create(&recv_msg_thread, NULL, &recv_msg_handler, NULL) != 0){
+        perror("pthread_create recv");
+        close(sockfd);
+        return EXIT_FAILURE;
+    }
+
+    while (1){
+        if(flag){
+            printf("\nBye\n");
+            break;
+        }
+        sleep(1);
+    }
 
     close(sockfd);
     return EXIT_SUCCESS;
