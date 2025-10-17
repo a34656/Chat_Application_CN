@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Private Chat Application</title>
+    <style>
+        body { font-family: Arial; margin: 20px; display: flex; gap: 20px; }
+        #auth-panel { width: 300px; border: 1px solid #ccc; padding: 15px; background: #f9f9f9; }
+        #chat-panel { flex: 1; display: none; }
+        #users-panel { width: 250px; border: 1px solid #ccc; padding: 10px; display: none; }
+        #chat { height: 400px; border: 1px solid #ccc; padding: 10px; overflow-y: auto; margin-bottom: 10px; background: white; }
+        #input-area { display: flex; gap: 5px; margin-bottom: 10px; }
+        #message { flex: 1; padding: 8px; }
+        button { padding: 8px 15px; cursor: pointer; }
+        .user { padding: 8px; margin: 5px 0; cursor: pointer; border: 1px solid #ddd; border-radius: 4px; }
+        .user:hover { background: #f0f0f0; }
+        .user.selected { background: #007bff; color: white; }
+        .pm { background: #e3f2fd; padding: 8px; margin: 5px 0; border-radius: 5px; border-left: 3px solid #2196f3; }
+        .system { color: #666; font-style: italic; padding: 5px; }
+        .error { color: #d32f2f; background: #ffebee; padding: 8px; border-radius: 4px; margin: 5px 0; }
+        .success { color: #388e3c; background: #e8f5e8; padding: 8px; border-radius: 4px; margin: 5px 0; }
+        .auth-step { margin: 10px 0; }
+        .auth-input { width: 100%; padding: 8px; margin: 5px 0; }
+        .status { padding: 10px; margin: 10px 0; border-radius: 4px; }
+        .status.connected { background: #d4edda; color: #155724; }
+        .status.disconnected { background: #f8d7da; color: #721c24; }
+        .status.auth { background: #fff3cd; color: #856404; }
+        .session-info { background: #e9ecef; padding: 5px; margin: 5px 0; font-size: 12px; }
+    </style>
+</head>
+<body>
+    <div id="auth-panel">
+        <h3>🔐 Authentication</h3>
+        <div id="session-info" class="session-info">Initializing session...</div>
+        <div id="status" class="status">Connecting to server...</div>
+        
+        <div id="auth-form">
+            <div class="auth-step">
+                <label>Command:</label>
+                <select id="auth-command" class="auth-input">
+                    <option value="LOGIN">LOGIN</option>
+                    <option value="REGISTER">REGISTER</option>
+                </select>
+            </div>
+            
+            <div class="auth-step">
+                <label>Username:</label>
+                <input type="text" id="auth-username" class="auth-input" placeholder="Enter username">
+            </div>
+            
+            <div class="auth-step">
+                <label>Password:</label>
+                <input type="password" id="auth-password" class="auth-input" placeholder="Enter password">
+            </div>
+            
+            <button onclick="startAuthentication()" style="width: 100%;">Start Authentication</button>
+        </div>
+
+        <div id="auth-progress" style="display: none;">
+            <div class="status auth">
+                <div id="auth-status">Starting authentication...</div>
+                <div id="auth-step"></div>
+            </div>
+            <button onclick="cancelAuth()" style="width: 100%; margin-top: 10px;">Cancel Authentication</button>
+        </div>
+    </div>
+
+    <div id="users-panel">
+        <h3>👥 Online Users</h3>
+        <div id="users">No users online</div>
+        <div style="margin-top: 10px;">
+            <button onclick="sendCommand('LIST')">🔄 Refresh List</button>
+        </div>
+        <div id="selected-user" style="margin-top: 10px; padding: 10px; background: #f8f9fa; border-radius: 4px; display: none;">
+            <strong>Private chat with:</strong>
+            <span id="target-username" style="color: #007bff;"></span>
+            <button onclick="clearSelection()" style="margin-left: 10px; padding: 2px 8px;">✖</button>
+        </div>
+    </div>
+    
+    <div id="chat-panel">
+        <h3>💬 Chat <span id="user-welcome" style="color: #666;"></span></h3>
+        <div id="chat"></div>
+        <div id="input-area">
+            <input type="text" id="message" placeholder="Type message... (Use @username for private messages)" />
+            <button onclick="sendMessage()">📤 Send</button>
+            <button onclick="sendCommand('LIST')">👥 List Users</button>
+            <button onclick="logout()">🚪 Logout</button>
+        </div>
+        <div style="margin-top: 10px; font-size: 12px; color: #666;">
+            <strong>Commands:</strong><br>
+            • <code>LIST</code> - Show online users<br>
+            • <code>@username message</code> - Private message<br>
+            • <code>exit</code> - Logout
+        </div>
+    </div>
+
+    <script>
+        let sessionId = null;
+        let selectedUser = null;
+
+        // Initialize session when page loads
+        async function initSession() {
+            try {
+                const response = await fetch('/session');
+                const data = await response.json();
+                sessionId = data.session_id;
+                document.getElementById('session-info').textContent = `Session: ${sessionId.slice(0, 8)}`;
+                console.log('Session ID:', sessionId);
+                updateStatus();
+            } catch (e) {
+                console.error('Failed to initialize session:', e);
+                document.getElementById('status').textContent = '❌ Failed to create session';
+                document.getElementById('status').className = 'status disconnected';
+            }
+        }
+
+        function updateStatus() {
+            if (!sessionId) return;
+            
+            fetch('/status', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ session_id: sessionId })
+            })
+            .then(response => response.json())
+            .then(data => {
+                const statusDiv = document.getElementById('status');
+                
+                if (!data.connected) {
+                    statusDiv.textContent = '❌ Disconnected from server';
+                    statusDiv.className = 'status disconnected';
+                    showAuthPanel();
+                } else if (data.authenticated) {
+                    statusDiv.textContent = '✅ Connected and authenticated';
+                    statusDiv.className = 'status connected';
+                    showChatPanel();
+                } else if (data.auth_in_progress) {
+                    statusDiv.textContent = '⏳ Authentication in progress...';
+                    statusDiv.className = 'status auth';
+                    updateAuthProgress(data.current_auth_step);
+                } else {
+                    statusDiv.textContent = '✅ Connected - Ready for authentication';
+                    statusDiv.className = 'status connected';
+                    showAuthPanel();
+                }
+            })
+            .catch(error => {
+                document.getElementById('status').textContent = '❌ Cannot connect to Flask bridge';
+                document.getElementById('status').className = 'status disconnected';
+            });
+        }
+
+        function showAuthPanel() {
+            document.getElementById('auth-panel').style.display = 'block';
+            document.getElementById('chat-panel').style.display = 'none';
+            document.getElementById('users-panel').style.display = 'none';
+        }
+
+        function showChatPanel() {
+            document.getElementById('auth-panel').style.display = 'none';
+            document.getElementById('chat-panel').style.display = 'block';
+            document.getElementById('users-panel').style.display = 'block';
+        }
+
+        async function startAuthentication() {
+            const command = document.getElementById('auth-command').value;
+            const username = document.getElementById('auth-username').value.trim();
+            const password = document.getElementById('auth-password').value.trim();
+
+            if (!username || !password) {
+                alert('Please enter both username and password');
+                return;
+            }
+
+            // Show progress UI
+            document.getElementById('auth-form').style.display = 'none';
+            document.getElementById('auth-progress').style.display = 'block';
+            updateAuthStep(0);
+
+            try {
+                const response = await fetch('/auth', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ 
+                        command: command,
+                        username: username,
+                        password: password,
+                        session_id: sessionId
+                    })
+                });
+                
+                const result = await response.json();
+                if (result.status === 'auth_started') {
+                    updateAuthStep(1);
+                } else {
+                    throw new Error(result.error || 'Authentication failed');
+                }
+            } catch (error) {
+                document.getElementById('auth-status').textContent = `❌ ${error.message}`;
+                document.getElementById('auth-status').className = 'error';
+                setTimeout(() => {
+                    cancelAuth();
+                }, 3000);
+            }
+        }
+
+        function cancelAuth() {
+            document.getElementById('auth-form').style.display = 'block';
+            document.getElementById('auth-progress').style.display = 'none';
+            document.getElementById('auth-status').className = '';
+        }
+
+        function updateAuthStep(step) {
+            const steps = [
+                "Starting authentication...",
+                "Sent command, waiting for server...", 
+                "Sent username, waiting for server...",
+                "Sent password, authenticating..."
+            ];
+            document.getElementById('auth-step').textContent = steps[step] || '';
+        }
+
+        function updateAuthProgress(step) {
+            const steps = [
+                "Waiting for command...",
+                "Waiting for username...", 
+                "Waiting for password...",
+                "Authenticating..."
+            ];
+            document.getElementById('auth-step').textContent = steps[step] || '';
+        }
+
+        function selectUser(username) {
+            selectedUser = username;
+            document.getElementById('target-username').textContent = username;
+            document.getElementById('selected-user').style.display = 'block';
+            
+            // Update UI
+            document.querySelectorAll('.user').forEach(user => {
+                user.classList.remove('selected');
+                if (user.textContent.includes(username)) {
+                    user.classList.add('selected');
+                }
+            });
+            
+            // Update input placeholder
+            document.getElementById('message').placeholder = `Private message to ${username}...`;
+        }
+
+        function clearSelection() {
+            selectedUser = null;
+            document.getElementById('selected-user').style.display = 'none';
+            document.getElementById('message').placeholder = 'Type message... (Use @username for private messages)';
+            document.querySelectorAll('.user').forEach(user => user.classList.remove('selected'));
+        }
+
+        async function sendMessage() {
+            const input = document.getElementById('message');
+            const message = input.value.trim();
+            
+            if (!message) return;
+            
+            let finalMessage = message;
+            if (selectedUser && !message.startsWith('@')) {
+                finalMessage = `@${selectedUser} ${message}`;
+            }
+            
+            await sendToServer(finalMessage);
+            input.value = '';
+            input.focus();
+        }
+
+        async function sendCommand(command) {
+            await sendToServer(command);
+        }
+
+        function logout() {
+            sendToServer('exit');
+            setTimeout(() => {
+                showAuthPanel();
+                document.getElementById('auth-username').value = '';
+                document.getElementById('auth-password').value = '';
+                document.getElementById('user-welcome').textContent = '';
+            }, 1000);
+        }
+
+        async function sendToServer(message) {
+            if (!sessionId) {
+                alert('No session available');
+                return;
+            }
+            
+            try {
+                const response = await fetch('/send', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ 
+                        message: message,
+                        session_id: sessionId 
+                    })
+                });
+                return await response.json();
+            } catch (error) {
+                console.error('Send error:', error);
+            }
+        }
+
+        function addMessage(text, className = '') {
+            const chat = document.getElementById('chat');
+            const div = document.createElement('div');
+            div.textContent = text;
+            if (className) div.className = className;
+            chat.appendChild(div);
+            chat.scrollTop = chat.scrollHeight;
+        }
+
+        function updateUsersList(listText) {
+            const usersDiv = document.getElementById('users');
+            const lines = listText.split('\n');
+            
+            // Extract usernames from "Online users: user1, user2, ..."
+            let usernames = [];
+            lines.forEach(line => {
+                if (line.includes('Online users:')) {
+                    const usersPart = line.split('Online users:')[1].trim();
+                    if (usersPart !== 'none') {
+                        usernames = usersPart.split(', ').map(u => u.trim()).filter(u => u);
+                    }
+                }
+            });
+            
+            if (usernames.length === 0) {
+                usersDiv.innerHTML = '<div class="system">No users online</div>';
+                return;
+            }
+            
+            usersDiv.innerHTML = '';
+            usernames.forEach(username => {
+                const userDiv = document.createElement('div');
+                userDiv.className = 'user';
+                userDiv.textContent = `👤 ${username}`;
+                userDiv.onclick = () => selectUser(username);
+                usersDiv.appendChild(userDiv);
+            });
+        }
+
+        async function pollMessages() {
+            if (!sessionId) return;
+            
+            try {
+                const response = await fetch('/receive', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ session_id: sessionId })
+                });
+                const data = await response.json();
+                
+                data.messages.forEach(msg => {
+                    if (msg.includes('ERROR:') || msg.includes('❌')) {
+                        addMessage(msg, 'error');
+                        // If auth fails, reset auth state
+                        if (msg.includes('Login failed') || msg.includes('Registration failed')) {
+                            cancelAuth();
+                        }
+                    } else if (msg.includes('SUCCESS:') || msg.includes('✅') || msg.includes('🔔')) {
+                        addMessage(msg, 'success');
+                        if (msg.includes('Login successful') || msg.includes('✅ Login successful')) {
+                            const username = document.getElementById('auth-username').value;
+                            document.getElementById('user-welcome').textContent = `- Welcome ${username}!`;
+                            showChatPanel();
+                            cancelAuth();
+                        }
+                        if (msg.includes('Registration successful')) {
+                            addMessage('✅ Registration successful! You can now login with your credentials.', 'success');
+                            // Switch to LOGIN mode
+                            document.getElementById('auth-command').value = 'LOGIN';
+                            cancelAuth();
+                        }
+                    } else if (msg.includes('[PM from') || msg.includes('[PM to') || msg.includes('🔒')) {
+                        addMessage(msg, 'pm');
+                    } else if (msg.includes('Online users:')) {
+                        addMessage(msg, 'system');
+                        updateUsersList(msg);
+                    } else if (msg.includes('Commands:')) {
+                        // Don't display command help
+                    } else if (msg.includes('Enter command') || msg.includes('Enter username') || msg.includes('Enter password')) {
+                        // These are authentication prompts, we handle them in auth flow
+                        console.log('Auth prompt:', msg);
+                    } else {
+                        addMessage(msg);
+                    }
+                });
+            } catch (e) {
+                console.error('Poll error:', e);
+            }
+        }
+
+        // Handle Enter key in message input
+        document.getElementById('message').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                sendMessage();
+            }
+        });
+
+        // Handle Enter key in auth form
+        document.getElementById('auth-password').addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                startAuthentication();
+            }
+        });
+
+        // Clean up on page unload
+        window.addEventListener('beforeunload', function() {
+            if (sessionId) {
+                fetch('/cleanup', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ session_id: sessionId }),
+                    keepalive: true
+                });
+            }
+        });
+
+        // Auto-refresh status every 2 seconds
+        setInterval(updateStatus, 2000);
+        
+        // Poll for messages every second
+        setInterval(pollMessages, 1000);
+        
+        // Get initial user list after login
+        setInterval(() => {
+            if (sessionId) {
+                sendCommand('LIST');
+            }
+        }, 10000);
+        
+        // Initialize session when page loads
+        initSession();
+    </script>
+</body>
+</html>

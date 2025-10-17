@@ -28,4 +28,13 @@ int save_message_to_db(const char *from_username, const char *message);
 
 void list_messages_for_user(const char *username);
 
-#endif 
+// Add private messaging function
+int send_private_message(const char *from_username, const char *to_username, const char *message);
+
+// Remove conflicting declaration - we'll use the simplified version in server2.c
+// void get_online_users(char ***usernames, int *count);
+
+// Remove this - not implemented
+// int start_http_bridge(unsigned short port);
+
+#endif

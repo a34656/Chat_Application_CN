@@ -6,9 +6,11 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <zlib.h>
+#include <pthread.h>
 
 #define BUFFER_SIZE 1024
 #define PORT 4221
+
 
 void send_response(int client_fd,const char *status, const char *details)
 {
@@ -43,8 +45,8 @@ int gzip_compress(const char *source, size_t source_len, char *dest, size_t dest
     ret = deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 
                       15 + 16, 8, Z_DEFAULT_STRATEGY); // 15+16 for gzip header/trailer
     
-    if (ret != Z_OK) {
-        return -1;
+                      if (ret != Z_OK) {
+                          return -1;
     }
     
     // Compress the data
@@ -92,15 +94,15 @@ void send_response_with_encoding(int client_fd, const char *status, const char *
             // Successfully compressed - send with gzip headers
             char headers[BUFFER_SIZE];
             snprintf(headers, sizeof(headers),
-                    "%s\r\n"
+            "%s\r\n"
                     "Content-Encoding: gzip\r\n"
                     "Content-Type: text/plain\r\n"
                     "Content-Length: %d\r\n"
                     "\r\n",
                     status, compressed_size);
             
-            // Send headers
-            send(client_fd, headers, strlen(headers), 0);
+                    // Send headers
+                    send(client_fd, headers, strlen(headers), 0);
             // Send compressed body
             send(client_fd, compressed, compressed_size, 0);
             
@@ -142,7 +144,7 @@ void handle_echo(int client_fd, const char *request, int use_gzip)
 {
     char *path_start = strstr(request, "GET /echo/")+ strlen("GET /echo/");\
     char *path_end = strstr(path_start, " "); 
-
+    
     if(!path_end)
     {
         send_response(client_fd, "HTTP/1.1 400 Bad Request", "Invalid Echo Request");
@@ -171,7 +173,7 @@ void handle_file_requests(int client_fd, const char *request)
     // strncpy(filename, path_start, path_end - path_start);
     // filename[path_end - path_start] = '\0';
 
-
+    
     // char filepath[BUFFER_SIZE];
     // snprintf(filepath, sizeof(filepath), "%s/%s", directory, filename);
     
@@ -189,7 +191,7 @@ void handle_file_requests(int client_fd, const char *request)
     // fseek(fp, 0, SEEK_END);
     // long file_size = ftell(fp);
     // fseek(fp, 0, SEEK_SET);
-
+    
     // // Read entire file
     // char *file_content = malloc(file_size + 1);
     // if (!file_content) {
@@ -201,24 +203,24 @@ void handle_file_requests(int client_fd, const char *request)
     // size_t bytes_read = fread(file_content, 1, file_size, fp);
     // file_content[bytes_read] = '\0';
     // fclose(fp);
-
+    
     // // For binary files, we need to send raw data
     // if (bytes_read > 0) 
     // {
-    //     // Build custom response for binary data
-    //     char response[BUFFER_SIZE * 2];
-    //     snprintf(response, sizeof(response),
-    //             "HTTP/1.1 200 OK\r\n"
-    //             "Content-Type: application/octet-stream\r\n"
-    //             "Content-Length: %zu\r\n"
+        //     // Build custom response for binary data
+        //     char response[BUFFER_SIZE * 2];
+        //     snprintf(response, sizeof(response),
+        //             "HTTP/1.1 200 OK\r\n"
+        //             "Content-Type: application/octet-stream\r\n"
+        //             "Content-Length: %zu\r\n"
     //             "\r\n", bytes_read);
-        
+    
     //     // Send headers
     //     send(client_fd, response, strlen(response), 0);
     //     // Send file content
     //     send(client_fd, file_content, bytes_read, 0);
     // } else {
-    //     send_response(client_fd, "HTTP/1.1 200 OK", "");
+        //     send_response(client_fd, "HTTP/1.1 200 OK", "");
     // }
 
     // free(file_content);
@@ -233,7 +235,7 @@ void handle_file_requests(int client_fd, const char *request)
     char filename[BUFFER_SIZE];
     strncpy(filename, path_start, path_end - path_start);
     filename[path_end - path_start] = '\0';
-
+    
     FILE *fp = fopen(filename, "r");
     if(!fp) {
         send_response(client_fd, "HTTP/1.1 404 Not Found", "File not found");
@@ -244,9 +246,9 @@ void handle_file_requests(int client_fd, const char *request)
     size_t bytes_read = fread(file_content, 1, sizeof(file_content) - 1, fp);
     file_content[bytes_read] = '\0';
     fclose(fp);
-
+    
     send_response(client_fd, "HTTP/1.1 200 OK", file_content);
-
+    
 }
 
 void handle_post_requests(int client_fd, const char *request)
@@ -259,7 +261,7 @@ void handle_post_requests(int client_fd, const char *request)
         send_response(client_fd, "HTTP/1.1 400 Bad Request", "Invalid POST Request");
         return;
     }
-
+    
     char filename[BUFFER_SIZE];
     strncpy(filename, path_start, path_end - path_start);
     filename[path_end - path_start] = '\0';
@@ -296,13 +298,13 @@ void handle_post_requests(int client_fd, const char *request)
 void handle_request(int client_fd, const char *request)
 {
     printf("Processing Request...\n");
-
+    
     int use_gzip = accepts_gzip(request);
     if (use_gzip) 
     {
         printf("Client accepts gzip encoding\n");
     }
-
+    
     if(strstr(request, "GET /user-agent"))
     {
         char *user_agent = strstr(request, "User-Agent: ");
@@ -341,6 +343,27 @@ void handle_request(int client_fd, const char *request)
     }
 }
 
+void *client_handler(void *arg) {
+    int client_fd = *(int *)arg;
+    free(arg);  // free memory allocated in main()
+
+    char read_buffer[BUFFER_SIZE];
+    while (1) {
+        memset(read_buffer, 0, sizeof(read_buffer));
+        ssize_t status_read = recv(client_fd, read_buffer, BUFFER_SIZE - 1, 0);
+
+        if (status_read <= 0) {
+            break; // client closed connection
+        }
+
+        printf("Request:\n%s\n", read_buffer);
+        handle_request(client_fd, read_buffer);
+    }
+
+    close(client_fd);
+    return NULL;
+}
+
 int main()
 {
     setbuf(stdout, NULL);
@@ -360,21 +383,21 @@ int main()
     }
 
     struct sockaddr_in serv_addr = { .sin_family = AF_INET,
-                                     .sin_port = htons(PORT),
-                                     .sin_addr = { htonl(INADDR_ANY) } };
-    
+        .sin_port = htons(PORT),
+        .sin_addr = { htonl(INADDR_ANY) } };
+        
     if(bind(server_fd, (struct sock_addr *)&serv_addr, sizeof(serv_addr)) < 0)
     {
         perror("Bind failed");
         return 1;
     }
-
+    
     if (listen(server_fd, 5) < 0)
     {
         perror("Listen failed");
         return 1;
     }
-
+    
     printf("Server listening on port %d...\n", PORT);
 
     int client_fd = accept(server_fd, NULL, NULL);
@@ -385,16 +408,52 @@ int main()
     }
 
     printf("Client connected\n");
+    
+    // char request[BUFFER_SIZE] = {0};
+    // ssize_t bytes_read = recv(client_fd, request, BUFFER_SIZE - 1, 0);
 
-    char request[BUFFER_SIZE] = {0};
-    ssize_t bytes_read = recv(client_fd, request, BUFFER_SIZE - 1, 0);
+    // if(bytes_read > 0)
+    // {
+    //     handle_request(client_fd, request);
+    // }
 
-    if(bytes_read > 0)
-    {
-        handle_request(client_fd, request);
+    // close(client_fd);
+
+    // while (1) 
+    // {
+    //     char read_buffer[BUFFER_SIZE] = {0};
+    //     ssize_t status_read = recv(client_fd, read_buffer, BUFFER_SIZE - 1, 0);
+
+    //     if (status_read <= 0) 
+    //     {
+    //         // Client closed connection or error
+    //         break;
+    //     }
+
+    //     printf("Request: %s\n", read_buffer);
+
+    //     // Call your handler functions (echo, user-agent, files, etc.)
+    //     handle_request(client_fd, read_buffer);
+    // }
+    // close(client_fd);
+    // close(server_fd);
+
+    while (1) {
+        int *client_fd = malloc(sizeof(int));
+        *client_fd = accept(server_fd, NULL, NULL);
+        if (*client_fd < 0) {
+            perror("Accept failed");
+            free(client_fd);
+            continue;
+        }
+
+        printf("Client connected\n");
+
+        pthread_t tid;
+        pthread_create(&tid, NULL, client_handler, client_fd);
+        pthread_detach(tid);  // auto cleanup when thread exits
     }
 
-    close(client_fd);
     close(server_fd);
     return 0;
 }
