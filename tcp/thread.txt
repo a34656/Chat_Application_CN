@@ -1,0 +1,600 @@
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <pthread.h>
+#include <sys/types.h>
+#include <signal.h>
+
+#define MAX_CLIENTS 100
+#define BUFFER_SZ 2048
+
+Explanation of the overall process
+This is a TCP chatroom server that:
+Listens for incoming TCP connections on a given port.
+For each accepted connection it spawns a pthread to handle that client.
+Each client sends its name first. The server broadcasts join/leave messages and forwards text messages from any client to all other connected clients.
+The server uses a global clients[] array to track active clients, protected by a pthread_mutex_t.
+Uses SIGPIPE ignoring so the process won't crash if it writes to a closed socket.
+
+static _Atomic unsigned int cli_count = 0;
+static int uid = 10;
+
+typedef struct {
+    struct sockaddr_in address;
+    int sockfd;
+    int uid;
+    char name[32];
+} client_t;
+
+client_t *clients[MAX_CLIENTS];
+pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+
+Explanation
+clients[] — array of pointers to client_t. Tracks up to MAX_CLIENTS.
+client_t — stores the client socket (sockfd), its address, unique uid, and the chosen name.
+cli_count — atomic counter for number of connected clients (used to deny new clients when full).
+uid — simple integer incremented to give each client a unique id.
+clients_mutex — protects concurrent access/modifications to the clients[] array.
+
+void str_overwrite_stdout() {
+    printf("\r%s", "> ");
+    fflush(stdout);
+}
+
+void str_trim_lf (char* arr, int length) {
+  int i;
+  for (i = 0; i < length; i++) { // trim \n
+    if (arr[i] == '\n') {
+      arr[i] = '\0';
+      break;
+    }
+  }
+}
+
+
+Explanation
+Small helper to print a prompt on the console. Not used in server code (useful for client CLI).
+Replaces the first \n with \0 to strip trailing newline from a string read by fgets() or similar.
+
+void print_client_addr(struct sockaddr_in addr) {
+    printf("%d.%d.%d.%d",
+        addr.sin_addr.s_addr & 0xff,
+        (addr.sin_addr.s_addr & 0xff00) >> 8,
+        (addr.sin_addr.s_addr & 0xff0000) >> 16,
+        (addr.sin_addr.s_addr & 0xff000000) >> 24);
+}
+
+
+Explanation
+Attempts to print IPv4 address bytes.
+Note: usually you should use inet_ntoa(addr.sin_addr) or inet_ntop() — the manual bit-manipulation may appear to work but can be confusing because of endianness / network byte order.
+
+
+
+void queue_add(client_t *cl){
+    pthread_mutex_lock(&clients_mutex);
+
+    for(int i=0; i < MAX_CLIENTS; ++i){
+        if(!clients[i]){
+            clients[i] = cl;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+
+Explanation
+What it does:
+Adds a new client (cl) to the global array clients[].
+Finds the first empty slot (if(!clients[i])) and places the pointer there.
+
+Why use a mutex?
+The global clients[] array is shared between all threads:
+The main thread adds clients (queue_add).
+Worker threads may remove clients (queue_remove).
+Other threads may iterate it (send_message).
+If two threads tried to modify clients[] at the same time without protection, you’d get a race condition → corrupted pointers, lost clients, crashes.
+pthread_mutex_lock ensures only one thread at a time can enter the critical section (the for loop that modifies clients[]).
+
+void queue_remove(int uid){
+    pthread_mutex_lock(&clients_mutex);
+
+    for(int i=0; i < MAX_CLIENTS; ++i){
+        if(clients[i]){
+            if(clients[i]->uid == uid){
+                clients[i] = NULL;
+                break;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+
+Explanation
+What it does:
+Removes a client from the array by setting its slot to NULL.
+It searches by the client’s unique id (uid), not socket, to ensure we remove the right one.
+
+Why search by uid?
+Multiple clients could come/go on different sockets, but uid is guaranteed to be unique per client (because the server increments it each time a new client connects).
+This avoids confusion in case sockets are reused by the OS.
+
+Why lock here?
+Again: another thread could be broadcasting with send_message() while we’re trying to remove this client.
+Without the mutex, send_message might dereference a freed pointer (clients[i]->sockfd) after it’s already been removed → segmentation fault.
+
+
+
+void send_message(char *s, int uid){
+    pthread_mutex_lock(&clients_mutex);
+
+    for(int i=0; i<MAX_CLIENTS; ++i){
+        if(clients[i]){
+            if(clients[i]->uid != uid){
+                if(write(clients[i]->sockfd, s, strlen(s)) < 0){
+                    perror("ERROR: write to descriptor failed");
+                    break;
+                }
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&clients_mutex);
+}
+
+
+Explanation
+What it does:
+Sends a message (s) to all connected clients except the sender.
+if(clients[i]->uid != uid) skips the client who sent the message.
+Uses write() to push the message into each client’s socket.
+
+Key details:
+Message fan-out
+Every message goes to all other clients — this is what makes it a chatroom (broadcast model).
+
+Skipping the sender
+Prevents echoing the same message back to the sender (common in chat apps).
+
+Error handling
+If write() fails (client disconnected or socket error), it prints an error.
+(But notice: it doesn’t remove the client automatically — a real system should remove clients if writes consistently fail.)
+
+Why lock here?
+While iterating clients[], another thread might remove a client. If that happens while you’re in the middle of for (i=0...), you might dereference a NULL or freed pointer.
+Locking ensures the array won’t change until you’re done sending.
+
+
+void *handle_client(void *arg){
+	char buff_out[BUFFER_SZ];
+	char name[32];
+	int leave_flag = 0;
+
+	cli_count++;
+	client_t *cli = (client_t *)arg;
+
+	// Name
+	if(recv(cli->sockfd, name, 32, 0) <= 0 || strlen(name) <  2 || strlen(name) >= 32-1){
+		printf("Didn't enter the name.\n");
+		leave_flag = 1;
+	} else{
+		strcpy(cli->name, name);
+		sprintf(buff_out, "%s has joined\n", cli->name);
+		printf("%s", buff_out);
+		send_message(buff_out, cli->uid);
+	}
+
+	bzero(buff_out, BUFFER_SZ);
+
+	while(1){
+		if (leave_flag) {
+			break;
+		}
+
+		int receive = recv(cli->sockfd, buff_out, BUFFER_SZ, 0);
+		if (receive > 0){
+			if(strlen(buff_out) > 0){
+				send_message(buff_out, cli->uid);
+
+				str_trim_lf(buff_out, strlen(buff_out));
+				printf("%s -> %s\n", buff_out, cli->name);
+			}
+		} else if (receive == 0 || strcmp(buff_out, "exit") == 0){
+			sprintf(buff_out, "%s has left\n", cli->name);
+			printf("%s", buff_out);
+			send_message(buff_out, cli->uid);
+			leave_flag = 1;
+		} else {
+			printf("ERROR: -1\n");
+			leave_flag = 1;
+		}
+
+		bzero(buff_out, BUFFER_SZ);
+	}
+
+  /* Delete client from queue and yield thread */
+	close(cli->sockfd);
+  queue_remove(cli->uid);
+  free(cli);
+  cli_count--;
+  pthread_detach(pthread_self());
+
+	return NULL;
+}
+
+
+Explanation:-
+void *handle_client(void *arg)
+
+This function is run in a separate thread for each connected client.
+It continuously listens for messages from one client and distributes them to others.
+When the client leaves, it cleans up (removes from the client list, closes the socket, frees memory).
+
+char buff_out[BUFFER_SZ];
+char name[32];
+int leave_flag = 0;
+
+buff_out: buffer to hold incoming messages from the client.
+name: stores the client’s username (up to 32 chars).
+leave_flag: indicates whether the client should disconnect.
+
+cli_count++;
+client_t *cli = (client_t *)arg;
+
+cli_count tracks how many clients are connected.
+cli is the pointer to the client_t struct passed when the thread was created.
+
+This struct usually has:-
+typedef struct 
+{
+    struct sockaddr_in address;
+    int sockfd;
+    int uid;
+    char name[32];
+} client_t;
+
+
+if(recv(cli->sockfd, name, 32, 0) <= 0 || strlen(name) < 2 || strlen(name) >= 32-1){
+    printf("Didn't enter the name.\n");
+    leave_flag = 1;
+} else {
+    strcpy(cli->name, name);
+    sprintf(buff_out, "%s has joined\n", cli->name);
+    printf("%s", buff_out);
+    send_message(buff_out, cli->uid);
+}
+
+The server waits for the client to send their name immediately after connecting.
+recv(cli->sockfd, name, 32, 0) reads upto 32 bytes from the socket.
+if the name is invalid, the client is flagged for removal.
+
+If valid:-
+The name is copied into cli->name.
+A "joined" message is created and:-
+Printed on the server console (printf).
+Sent to all other clients using send_message()
+
+CLEAR BUFFER
+bzero(buff_out, BUFFER_SZ);
+Resets buff_out to zero before the main loop.
+
+
+while(1)
+{
+        //Infinite loop until the client disconnects (leave_flag set).
+		if (leave_flag) {
+			break;
+		}
+
+	->	int receive = recv(cli->sockfd, buff_out, BUFFER_SZ, 0);
+		if (receive > 0){
+			if(strlen(buff_out) > 0){
+				send_message(buff_out, cli->uid);
+
+				str_trim_lf(buff_out, strlen(buff_out));
+				printf("%s -> %s\n", buff_out, cli->name);
+			}
+	->	} else if (receive == 0 || strcmp(buff_out, "exit") == 0){
+			sprintf(buff_out, "%s has left\n", cli->name);
+			printf("%s", buff_out);
+			send_message(buff_out, cli->uid);
+			leave_flag = 1;
+		} else {
+			printf("ERROR: -1\n");
+			leave_flag = 1;
+		}
+
+		bzero(buff_out, BUFFER_SZ);
+	}
+
+  /* Delete client from queue and yield thread */
+	close(cli->sockfd);
+  queue_remove(cli->uid);
+  free(cli);
+  cli_count--;
+  pthread_detach(pthread_self());
+
+	return NULL;
+}
+
+
+->Case 1: receive > 0 → The client sent data.
+recv() reads into buff_out.
+If the buffer is not empty:
+The message is broadcasted to all other clients (send_message()).
+Trailing newline characters are trimmed (str_trim_lf).
+
+->Case 2: receive == 0 → Client closed the connection (gracefully).
+Case 3: message = "exit" → Client typed exit, so they leave voluntarily.
+Case 4: receive == -1 → Error occurred, client must be disconnected.
+Each case sets leave_flag = 1.
+
+close(cli->sockfd); → Closes the client’s socket.
+queue_remove(cli->uid); → Removes this client from the global clients[] list.
+free(cli); → Frees the memory allocated for this client struct.
+cli_count--; → Decrease number of connected clients.
+pthread_detach(pthread_self()); → Detaches this thread so that resources are freed automatically when it exits.
+
+
+
+
+Now for the client side.
+
+void catch_ctrl_c_and_exit(int sig) {
+    flag = 1;
+}
+This is a signal handler.
+It catches Ctrl+C (SIGINT) input from the user.
+Instead of instantly killing the program, it sets a global variable flag = 1 which can be used to gracefully exit (close sockets, free memory, etc.).
+
+
+void send_msg_handler() {
+    char message[LENGTH] = {};
+    char buffer[LENGTH + 32] = {};
+
+    while(1) {
+        str_overwrite_stdout();
+        fgets(message, LENGTH, stdin);
+        str_trim_lf(message, LENGTH);
+
+        if (strcmp(message, "exit") == 0) {
+            break;
+        } else {
+            sprintf(buffer, "%s: %s\n", name, message);
+            send(sockfd, buffer, strlen(buffer), 0);
+        }
+
+        bzero(message, LENGTH);
+        bzero(buffer, LENGTH + 32);
+    }
+    catch_ctrl_c_and_exit(2);
+}
+
+Explanation:-
+Local buffers:
+message → stores what the user types.
+buffer → stores the final formatted message ("name: message").
+Infinite loop:
+Keeps reading user input until "exit" is typed.
+str_overwrite_stdout();
+Small helper function (probably prints "> " or resets cursor) so the chat looks clean.
+fgets(message, LENGTH, stdin);
+Reads user input from the keyboard.
+str_trim_lf(message, LENGTH);
+Removes trailing newline \n from the input so it doesn’t mess up formatting.
+
+formatting.
+
+Exit condition:
+
+if (strcmp(message, "exit") == 0) {
+    break;
+}
+If the user types "exit", break out of loop.
+
+Otherwise, prepare message:
+
+sprintf(buffer, "%s: %s\n", name, message);
+send(sockfd, buffer, strlen(buffer), 0);
+
+Combines the username (name) with the message.
+Sends it to the server using send() over the socket.
+
+Clear buffers:
+bzero(message, LENGTH); and bzero(buffer, LENGTH + 32); reset the arrays for next input.
+
+After loop ends:
+catch_ctrl_c_and_exit(2);
+Simulates receiving Ctrl+C, so the client gracefully disconnects.
+
+void recv_msg_handler() {
+    char message[LENGTH] = {};
+    while (1) {
+        int receive = recv(sockfd, message, LENGTH, 0);
+        if (receive > 0) {
+            printf("%s", message);
+            str_overwrite_stdout();
+        } else if (receive == 0) {
+            break;
+        } else {
+            // -1
+        }
+        memset(message, 0, sizeof(message));
+    }
+}
+
+
+Local buffer:
+
+message stores messages received from the server.
+
+Infinite loop:
+Keeps listening for messages from the server until disconnected.
+
+int receive = recv(sockfd, message, LENGTH, 0);
+
+Reads data from the server socket into message.
+receive is the number of bytes read (or 0 / -1 for errors).
+
+Cases:
+
+receive > 0:
+Successfully got a message → print it.
+str_overwrite_stdout(); keeps the prompt clean for user input.
+
+receive == 0:
+Server closed the connection → break the loop.
+
+receive == -1:
+Error occurred → currently ignored, but in a real program should handle properly.
+
+Clear buffer:
+memset(message, 0, sizeof(message)); resets buffer before next recv()
+
+
+
+High-level purpose
+
+This main():
+
+reads the server port from the command line,
+
+asks the user for their name,
+
+opens a TCP connection to the server,
+
+sends the name to the server,
+
+launches two threads (one to read user input and send to server, one to receive messages from server),
+
+waits for a shutdown signal, and then closes the socket and exits.
+
+Line-by-line / block explanation
+1) Argument check
+if(argc != 2){
+  printf("Usage: %s <port>\n", argv[0]);
+  return EXIT_FAILURE;
+}
+
+
+Ensures the user supplied exactly one argument (the port). If not, program prints usage and exits.
+
+2) IP & port
+char *ip = "127.0.0.1";
+int port = atoi(argv[1]);
+
+
+ip is hard-coded to localhost.
+
+atoi(argv[1]) converts the port string to an int. (Note: atoi does not detect errors — strtol is safer.)
+
+3) Install signal handler
+signal(SIGINT, catch_ctrl_c_and_exit);
+
+
+Registers a function to run when user presses Ctrl+C (SIGINT). The handler sets a flag so the program can shut down gracefully instead of terminating immediately.
+
+4) Prompt for username
+printf("Please enter your name: ");
+fgets(name, 32, stdin);
+str_trim_lf(name, strlen(name));
+
+
+fgets reads up to 31 characters and NUL-terminator.
+
+str_trim_lf removes a trailing newline.
+
+The program then validates length.
+
+Why read the name here? the client uses the name in every outgoing message and sends it to the server immediately so the server can announce/join the room.
+
+5) Validate name length
+if (strlen(name) > 32 || strlen(name) < 2){
+  printf("Name must be less than 30 and more than 2 characters.\n");
+  return EXIT_FAILURE;
+}
+
+
+This checks the length, but the check has logic problems (see Issues & fixes below).
+
+6) Prepare struct sockaddr_in
+struct sockaddr_in server_addr;
+/* Socket settings */
+sockfd = socket(AF_INET, SOCK_STREAM, 0);
+server_addr.sin_family = AF_INET;
+server_addr.sin_addr.s_addr = inet_addr(ip);
+server_addr.sin_port = htons(port);
+
+
+socket() creates a TCP socket; sockfd is the descriptor used for all send/recv calls.
+
+server_addr is populated with IPv4 family, address and port. (Better to memset() the struct first — see fixes.)
+
+7) Connect to server
+int err = connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr));
+if (err == -1) {
+  printf("ERROR: connect\n");
+  return EXIT_FAILURE;
+}
+
+
+connect() performs the TCP three-way handshake. On success, the socket is connected.
+
+8) Send name to server
+send(sockfd, name, 32, 0);
+
+
+Sends exactly 32 bytes (fixed-length) containing the user name to the server. This works if server expects a fixed-length name, but has caveats (see below).
+
+9) Create threads
+pthread_create(&send_msg_thread, NULL, (void *) send_msg_handler, NULL);
+pthread_create(&recv_msg_thread, NULL, (void *) recv_msg_handler, NULL);
+
+
+Two threads are created:
+
+send_msg_handler reads keyboard and sends messages.
+
+recv_msg_handler listens for server messages and prints them.
+
+NOTE: these handler functions should have the signature void *func(void *arg) to match pthread_create. See fixes.
+
+10) Main loop waits for flag
+while (1){
+  if(flag){
+    printf("\nBye\n");
+    break;
+  }
+}
+
+
+Busy-waits checking a global flag (set by the signal handler or by send_msg_handler when user types exit). When flag becomes non-zero, the client exits the loop, closes the socket and ends.
+
+11) Cleanup
+close(sockfd);
+return EXIT_SUCCESS;
+
+
+Close the socket and exit.
+
+Concurrency & thread interaction — how it all runs
+
+main creates two threads and then idles.
+
+send_msg_handler is blocking on fgets()/user input; when user types messages it calls send(sockfd, ...).
+
+recv_msg_handler blocks on recv(); when server sends data it gets printed.
+
+send() and recv() operate concurrently on the same sockfd. That’s acceptable: POSIX allows concurrent send and recv on the same socket from different threads.
+
+When user types "exit" or presses Ctrl+C, flag is set. send or recv threads should finish and free resources, though your main currently does not pthread_join().

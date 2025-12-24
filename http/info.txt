@@ -1,0 +1,201 @@
+HTTP/2 and HTTP/3 (the truth)
+
+Now, for HTTP/2 or HTTP/3:
+You cannot “just change headers” to upgrade a socket to HTTP/2 or HTTP/3.
+They are binary protocols with complex framing and multiplexing that require libraries like nghttp2 or quiche.
+HTTP/2 (h2) runs over TLS (HTTPS) or cleartext TCP (h2c) but uses binary frames.
+HTTP/3 (h3) runs over QUIC (UDP + TLS 1.3) — not even TCP sockets!
+So if you want HTTP/2 or 3 support in C:
+Use a library like:
+nghttp2
+ → for HTTP/2
+quiche
+ → for HTTP/3 (QUIC)
+Or integrate your chat app with libcurl or libmicrohttpd which abstract these for you.
+
+Parsing
+Parsing in HTTP refers to the process of interpreting and breaking down an HTTP message (either a request or a response) into its constituent parts.
+This allows the receiving entity (a server for a request, a client for a response) to understand the message's content and act upon it.
+When a web server receives an HTTP GET request like:
+Code
+
+GET /index.html HTTP/1.1
+Host: www.example.com
+User-Agent: Mozilla/5.0
+An HTTP parser on the server would:
+Identify the method as GET.
+Identify the URI as /index.html.
+Identify the HTTP version as HTTP/1.1.
+Extract the Host header with the value www.example.com.
+Extract the User-Agent header with the value Mozilla/5.0.
+This parsed information allows the server to locate index.html and send it back to the client.
+
+
+Yes 👍 You can absolutely see the **HTTP GET request** that `curl` is about to send before it even leaves your machine. There are a few ways to do this:
+
+---
+
+### 🔹 1. Use `curl -v` (shows request + response)
+
+```bash
+curl -v http://localhost:4221
+```
+
+This shows something like:
+
+```
+> GET / HTTP/1.1
+> Host: localhost:4221
+> User-Agent: curl/8.6.0
+> Accept: */*
+>
+< HTTP/1.1 200 OK
+< Content-Length: 7
+< Content-Type: text/plain
+<
+Welcome!
+```
+
+* Lines starting with `>` = request sent by curl.
+* Lines starting with `<` = response received from server.
+
+So you **do see the GET request** here, but only as it’s being sent.
+
+---
+
+### 🔹 2. Use `curl --trace-ascii -`
+
+This prints the **raw data curl writes to the socket** (request) and what it reads back (response).
+
+```bash
+curl --trace-ascii - http://localhost:4221
+```
+
+You’ll see headers and body separated more clearly.
+
+---
+
+### 🔹 3. Use `--output -` and `--include`
+
+```bash
+curl -v --include --output - http://localhost:4221
+```
+
+* `--include` includes response headers in output.
+* `--output -` forces body to stdout.
+
+---
+
+### 🔹 4. View request **before sending** (dry run)
+
+If you want to **see the exact HTTP request without actually sending it**, `curl` itself doesn’t have a pure “dry-run” mode. But two tricks:
+
+* Use `--write-out` with a proxy:
+
+  ```bash
+  curl -v --request GET http://localhost:4221 --output /dev/null
+  ```
+
+  (you see the request in `-v`, but no body kept)
+
+* Or, better: use `echo` + `nc` to craft and inspect your request manually:
+
+  ```bash
+  echo -e "GET / HTTP/1.1\r\nHost: localhost:4221\r\n\r\n" | nc localhost 4221
+  ```
+
+  Here you **see exactly what’s being sent** because you wrote it.
+
+✅ **Best option:** `curl -v` → see headers + request line.
+✅ **For absolute control:** write the request yourself with `nc`.
+
+Do you want me to show you how to **make curl dump the raw request into a file** (so you can inspect it before sending), or is seeing it in the terminal with `-v` enough?
+
+
+
+
+use of snprintf()
+char response[BUFFER_SIZE]; // Empty, uninitialized buffer
+// response = [garbage values, random data, unknown content]
+
+snprintf(response, sizeof(response),
+        "%s\r\nContent-Length: %zu\r\n\r\n%s",
+        "HTTP/1.1 200 OK", 7, "Welcome!");
+
+// response buffer now contains:
+'H' 'T' 'T' 'P' '/' '1' '.' '1' ' ' '2' '0' '0' ' ' 'O' 'K' '\r' '\n' 
+'C' 'o' 'n' 't' 'e' 'n' 't' '-' 'L' 'e' 'n' 'g' 't' 'h' ':' ' ' '7' '\r' '\n' 
+'\r' '\n'
+'W' 'e' 'l' 'c' 'o' 'm' 'e' '!' '\0'
+
+Compression in HTTP
+
+What is compression in HTTP?
+
+HTTP allows clients (like browsers or curl) to tell the server:
+
+"Hey, I can handle compressed responses. If you send me compressed data, it’ll save bandwidth."
+
+Compression reduces the amount of data sent over the network.
+
+2. The Accept-Encoding header
+
+The client (browser or curl) uses this header to tell the server which compression formats it supports. For example:
+
+GET /echo/foo HTTP/1.1
+Host: localhost:4221
+User-Agent: curl/7.81.0
+Accept: */*
+Accept-Encoding: gzip
+
+
+Accept-Encoding: gzip → The client says: “I can accept gzip-compressed responses.”
+
+Other possible values (not needed for now) could be deflate, br (Brotli), etc.
+
+3. The server’s response with compression
+
+When the server sees Accept-Encoding: gzip:
+
+It chooses a compression method it supports (gzip in your case).
+
+It compresses the body of the response using gzip.
+
+It tells the client which encoding it used with the Content-Encoding header.
+
+Example:
+
+HTTP/1.1 200 OK
+Content-Encoding: gzip
+Content-Type: text/plain
+Content-Length: 23
+
+...binary compressed data...
+
+
+Content-Encoding: gzip → The client knows it must decompress the body using gzip.
+
+Content-Type → The original type of the uncompressed content (e.g., text/plain).
+
+Content-Length → The length of the compressed body.
+
+int gzip_compress(const char *input, size_t input_len, unsigned char *output, size_t *output_len) {
+    z_stream strm = {0};
+    strm.next_in = (Bytef *)input;
+    strm.avail_in = input_len;
+    strm.next_out = output;
+    strm.avail_out = *output_len;
+
+    // 16 + MAX_WBITS gives gzip header/trailer
+    if (deflateInit2(&strm, Z_BEST_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        return -1;
+
+    if (deflate(&strm, Z_FINISH) != Z_STREAM_END) {
+        deflateEnd(&strm);
+        return -1;
+    }
+
+    *output_len = strm.total_out;
+    deflateEnd(&strm);
+    return 0;
+}
